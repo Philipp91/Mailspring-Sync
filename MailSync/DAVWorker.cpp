@@ -2916,9 +2916,25 @@ void DAVWorker::writeAndResyncEvent(shared_ptr<Event> event, const string & icsD
         throw SyncException("no-calendar", "Calendar not found for event syncback", false);
     }
 
-    string calendarUrl = resolvedCalendarURL(calendar->path());
     string href = event->href();
     string existingEtag = event->etag();
+    auto removeUnsyncedRows = [&]() {
+        MailStoreTransaction transaction{store, "writeAndResyncEvent"};
+        for (auto & row : store->findAll<Event>(Query().equal("calendarId", event->calendarId()).equal("icsuid", event->icsUID()))) {
+            if (row->href() == "" && row->etag() == "") store->remove(row.get());
+        }
+        transaction.commit();
+    };
+
+    string calendarUrl;
+    try {
+        calendarUrl = resolvedCalendarURL(calendar->path());
+    } catch (SyncException & e) {
+        if (refusedByServer(e) && href == "" && existingEtag == "") {
+            removeUnsyncedRows();
+        }
+        throw;
+    }
 
     // 2. Determine the href for the event
     if (href == "") {
@@ -2943,17 +2959,14 @@ void DAVWorker::writeAndResyncEvent(shared_ptr<Event> event, const string & icsD
             // refused a new event, rows it never held are removed, which no sync would do. Rows with an
             // href or etag came from the server: a new occurrence row can join a series held at an href
             // other than the one tried. A new event that failed for another reason keeps its rows.
+            bool held = false;
             try {
-                bool held = storeServerCopy(event->calendarId(), calendarUrl, href);
-                if (!held && refusedNewEvent) {
-                    MailStoreTransaction transaction{store, "writeAndResyncEvent"};
-                    for (auto & row : store->findAll<Event>(Query().equal("calendarId", event->calendarId()).equal("icsuid", event->icsUID()))) {
-                        if (row->href() == "" && row->etag() == "") store->remove(row.get());
-                    }
-                    transaction.commit();
-                }
+                held = storeServerCopy(event->calendarId(), calendarUrl, href);
             } catch (std::exception & ex) {
                 logger->warn("-X Could not read event {} back: {}", href, ex.what());
+            }
+            if (!held && refusedNewEvent) {
+                removeUnsyncedRows();
             }
             if (e.key.find("412") != string::npos) {
                 // Precondition failed - etag conflict, throw a more descriptive error

@@ -1,0 +1,48 @@
+name: caldav-refused-new-event-rollback
+description: >
+  When creating a CalDAV event is refused by the server (e.g. 401 or 403), the optimistic local row
+  inserted in performLocal is removed rather than left orphaned on the calendar — both when PUT and
+  the read-back REPORT are refused, and when calendar URL resolution is refused before PUT.
+source: RFC 4791 section 5.3.2
+env:
+  CALENDAR_SYNC_NOW: 1791936000 # 2026-10-14T00:00Z
+servers:
+  - {fake: dovecot, dav: radicale}
+mailboxes:
+  INBOX: {messages: 1}
+calendars:
+  work:
+    name: Work
+    events:
+      planning.ics: {uid: uid-planning, summary: Planning, start: 20261020T090000Z, end: 20261020T100000Z}
+steps:
+  - wait: {expect: {calendars_match_server: {}, event_count: 1}, timeout: 60}
+  # Case 1: calendar URL is already known, so PUT and the read-back REPORT both get 401.
+  - server.dav_password: {password: changed-elsewhere}
+  - client.task:
+      __cls: SyncbackEventTask
+      calendar_of: Work
+      event:
+        ics: "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Mailspring//harness//EN\r\nBEGIN:VEVENT\r\nUID:uid-refused-put\r\nDTSTAMP:20261001T000000Z\r\nDTSTART:20261024T090000Z\r\nDTEND:20261024T100000Z\r\nSUMMARY:Refused PUT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    as: create_put
+  - wait: {task: create_put}
+  - assert:
+      event_count: 1
+      events:
+        "uid-planning|": {ics_has: ["SUMMARY:Planning"]}
+  # Case 2: after restart, resolvedCalendarURL itself gets 401 before PUT.
+  - restart: {}
+  - wait: {log: "Stopping sync - unable to authenticate", timeout: 60}
+  - client.task:
+      __cls: SyncbackEventTask
+      calendar_of: Work
+      event:
+        ics: "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Mailspring//harness//EN\r\nBEGIN:VEVENT\r\nUID:uid-refused-discovery\r\nDTSTAMP:20261001T000000Z\r\nDTSTART:20261025T090000Z\r\nDTEND:20261025T100000Z\r\nSUMMARY:Refused Discovery\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    as: create_discovery
+  - wait: {task: create_discovery}
+expect:
+  task_error: {create_put: "Invalid Response Code: 401", create_discovery: "Invalid Response Code: 401"}
+  event_count: 1
+  events:
+    "uid-planning|": {ics_has: ["SUMMARY:Planning"]}
+  running: true
